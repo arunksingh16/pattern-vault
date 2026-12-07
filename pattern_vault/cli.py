@@ -8,6 +8,8 @@ Usage (also available as `pv`):
     pattern-vault search <query> [--category CAT] [--language LANG]
     pattern-vault stats
     pattern-vault chat
+    pattern-vault export <file.json> [--category CAT] [--language LANG]
+    pattern-vault import <file.json>
     pattern-vault mcp [--transport stdio|http] [--port PORT]
     pattern-vault --version
 """
@@ -17,6 +19,7 @@ import json
 import socket
 import sys
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ALL_INTERFACES = {"0.0.0.0", "::"}  # matched against --host, not bound  # nosec B104
@@ -92,6 +95,51 @@ def cmd_stats(args):
     print(f"  Repo insights: {stats['insights']}")
     print(f"  Categories: {', '.join(stats['categories']) or 'none'}")
     print(f"  Languages: {', '.join(stats['languages']) or 'none'}")
+
+
+def cmd_export(args):
+    """Export patterns (with code) and repo insights to a JSON file."""
+    from .store.db import get_connection, init_db
+    from .store.vault_io import export_vault
+
+    conn = get_connection()
+    init_db(conn)
+    data = export_vault(conn, category=args.category, language=args.language)
+    conn.close()
+
+    Path(args.file).write_text(json.dumps(data, indent=2), encoding="utf-8")
+    print(
+        f"Exported {len(data['patterns'])} patterns and {len(data['insights'])} insights to {args.file}"
+    )
+
+
+def cmd_import(args):
+    """Import a JSON file written by `pv export` into the current vault."""
+    from .store.db import get_connection, init_db
+    from .store.vault_io import ImportFormatError, import_vault
+
+    try:
+        data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Couldn't read {args.file}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    conn = get_connection()
+    init_db(conn)
+    try:
+        stats = import_vault(conn, data)
+    except ImportFormatError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    finally:
+        conn.close()
+
+    print(
+        f"Patterns: {stats['patterns_imported']} imported, "
+        f"{stats['patterns_skipped']} already present. "
+        f"Insights: {stats['insights_imported']} imported, "
+        f"{stats['insights_skipped']} already present."
+    )
 
 
 def cmd_chat(args):
@@ -244,6 +292,20 @@ def main(argv: list[str] | None = None):
     # chat
     subparsers.add_parser("chat", help="Interactive agent chat")
 
+    # export
+    p_export = subparsers.add_parser(
+        "export", help="Export patterns and insights to a JSON file"
+    )
+    p_export.add_argument("file", help="Path to write the JSON export to")
+    p_export.add_argument("--category", help="Only export patterns in this category")
+    p_export.add_argument("--language", help="Only export patterns in this language")
+
+    # import
+    p_import = subparsers.add_parser(
+        "import", help="Import patterns and insights from a JSON export"
+    )
+    p_import.add_argument("file", help="Path to the JSON export file to import")
+
     # serve
     p_serve = subparsers.add_parser("serve", help="Run the API and UI on one port")
     p_serve.add_argument("--host", default="127.0.0.1", help="Host to listen on (default: 127.0.0.1)")
@@ -269,6 +331,10 @@ def main(argv: list[str] | None = None):
         cmd_stats(args)
     elif args.command == "chat":
         cmd_chat(args)
+    elif args.command == "export":
+        cmd_export(args)
+    elif args.command == "import":
+        cmd_import(args)
     elif args.command == "serve":
         cmd_serve(args)
     elif args.command == "setup":

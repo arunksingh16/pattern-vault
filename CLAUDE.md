@@ -70,10 +70,11 @@ pattern-vault/
 │   ├── settings.py             # ★ The only place config is read: env > config.toml > default
 │   ├── setup_wizard.py         # `pattern-vault setup`: Ollama detection, backend, code folders
 │   ├── web_dist/               # Built UI copied in at release time (git-ignored)
-│   ├── cli.py                  # CLI (`pattern-vault`/`pv`): serve (API+UI), mcp, index, search, stats, chat
+│   ├── cli.py                  # CLI (`pattern-vault`/`pv`): serve (API+UI), mcp, index, search, stats, chat, export, import
 │   ├── store/
 │   │   ├── __init__.py
-│   │   └── db.py               # ★ SQLite schema, CRUD, FTS5 search, dedup, stats
+│   │   ├── db.py               # ★ SQLite schema, CRUD, FTS5 search, dedup, stats
+│   │   └── vault_io.py         # JSON export/import (format_version, content_hash dedup)
 │   ├── indexer/
 │   │   ├── __init__.py
 │   │   ├── chunker.py          # ★ Tree-sitter AST parsing, file scanning, LANG_MAP
@@ -259,6 +260,8 @@ uv run pv search "retry backoff"             # search patterns
 uv run pv search "auth" --category api_pattern --language python
 uv run pv stats                              # vault statistics
 uv run pv chat                               # terminal agentic chat
+uv run pv export vault.json [--category X] [--language Y]   # vault -> portable JSON
+uv run pv import vault.json                  # JSON -> vault (idempotent, content_hash dedup)
 
 # ── One command: API + built UI on one port (uses web/dist in a checkout) ──
 uv run pv serve [--port 8001]                                  # http://localhost:8001
@@ -373,13 +376,12 @@ cd web && npm run build
 4. **Conversation summarisation**: Inject mid-conversation summary for long sessions to stay within context limits.
 5. **Bundle optimisation**: The React build pulls many Shiki language/theme chunks. Code-split or narrow loaded languages/themes.
 6. **Broader pytest coverage**: Extend tests to MCP tools, UI helpers, schema migrations, route error paths, and extraction edge cases.
-7. **Export/import**: JSON export of vault for sharing across machines.
-8. **Ranking with numeric quality scores**: `quality_score` is stored (schema v10) and returned by MCP `search_patterns`, but search ranking does not yet combine it with BM25.
-9. **Multi-vault support**: Per-project vaults via project-scoped `PATTERN_VAULT_DB`.
-10. **Grammar coverage**: Only Python, JavaScript and TypeScript/TSX have tree-sitter grammars. Other languages are split on blank lines and give the model fragments. The batch log, Explorer and Ingestion panels name those languages, but nothing fixes them yet. With `tree-sitter-cpp` installed, `llama-context.cpp` went from 837 chunks to 209.
-11. **Oversized chunks are dropped**: Chunks over `MAX_CHUNK_TOKENS` are skipped, so very large functions are never indexed. Splitting them into sub-chunks is not implemented.
-12. **MCP SDK 2.x migration**: `mcp` is pinned `<2` because 2.x renamed `FastMCP` to `MCPServer` (`from mcp.server.mcpserver import MCPServer`) and changed other APIs. Port `pattern_vault/server/mcp_server.py` before lifting the pin.
-13. **Tailwind 4 migration**: `npm audit` reports 3 moderate findings, all from `postcss-selector-parser` <7.1.6 (Dependabot #87), which Tailwind 3 and `postcss-nested` pin to `^6`. They are build-time only and don't ship in the app. The fix is Tailwind 4, which changes the config format and design tokens.
+7. **Ranking with numeric quality scores**: `quality_score` is stored (schema v10) and returned by MCP `search_patterns`, but search ranking does not yet combine it with BM25.
+8. **Multi-vault support**: Per-project vaults via project-scoped `PATTERN_VAULT_DB`.
+9. **Grammar coverage**: Only Python, JavaScript and TypeScript/TSX have tree-sitter grammars. Other languages are split on blank lines and give the model fragments. The batch log, Explorer and Ingestion panels name those languages, but nothing fixes them yet. With `tree-sitter-cpp` installed, `llama-context.cpp` went from 837 chunks to 209.
+10. **Oversized chunks are dropped**: Chunks over `MAX_CHUNK_TOKENS` are skipped, so very large functions are never indexed. Splitting them into sub-chunks is not implemented.
+11. **MCP SDK 2.x migration**: `mcp` is pinned `<2` because 2.x renamed `FastMCP` to `MCPServer` (`from mcp.server.mcpserver import MCPServer`) and changed other APIs. Port `pattern_vault/server/mcp_server.py` before lifting the pin.
+12. **Tailwind 4 migration**: `npm audit` reports 3 moderate findings, all from `postcss-selector-parser` <7.1.6 (Dependabot #87), which Tailwind 3 and `postcss-nested` pin to `^6`. They are build-time only and don't ship in the app. The fix is Tailwind 4, which changes the config format and design tokens.
 
 ## Dependencies
 

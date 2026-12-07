@@ -68,7 +68,7 @@ flowchart TB
     user["Developer / Claude Code / Browser UI"]
 
     subgraph access["Access Layer"]
-        cli["CLI\nserve / setup / index / search / stats / chat / mcp"]
+        cli["CLI\nserve / setup / index / search / stats / chat / export / import / mcp"]
         mcp["FastMCP Server\n8 vault tools"]
         web["React Dashboard\nVite + TanStack Query + Zustand"]
         api["FastAPI BFF\nchat / patterns / workspace / usage"]
@@ -198,9 +198,19 @@ uv run pv index /path/to/repo --profile curated
 uv run pv search "auth middleware" --category api_pattern --language python
 uv run pv search "worker queue" --full
 uv run pv chat
+uv run pv export vault.json           # export patterns + insights to JSON
+uv run pv export vault.json --category api_pattern --language python
+uv run pv import vault.json           # import a JSON export into the current vault
 uv run pv serve                      # API + UI on one port (http://localhost:8001)
 uv run pv mcp --transport http --host 127.0.0.1 --port 8000
 ```
+
+`export`/`import` move a vault between machines, or share one, without copying the SQLite
+file — which would also carry chat history, index jobs, and token usage. The JSON file
+has a top-level `format_version`; `import` refuses a file from an incompatible version
+with a clear error instead of guessing. Import is idempotent: it dedups patterns by
+`content_hash` and insights by exact text, so importing the same file twice adds nothing
+the second time, and a pattern that already exists keeps its local `user_notes`.
 
 Indexing profiles:
 

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 
 import pytest
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from pattern_vault import cli
 from pattern_vault.api.routes import mcp_monitor
+from pattern_vault.store.db import get_connection, init_db, insert_pattern
 
 
 def _free_port() -> int:
@@ -22,6 +24,64 @@ def test_version_flag_prints_package_version(capsys):
 
     assert exc.value.code == 0
     assert "0.2.1" in capsys.readouterr().out
+
+
+def test_export_then_import_round_trips_through_the_cli(monkeypatch, tmp_path, capsys):
+    source_db = tmp_path / "source.db"
+    target_db = tmp_path / "target.db"
+    export_file = tmp_path / "vault.json"
+
+    monkeypatch.setenv("PATTERN_VAULT_DB", str(source_db))
+    conn = get_connection(source_db)
+    init_db(conn)
+    insert_pattern(
+        conn,
+        name="Retry helper",
+        summary="Retries transient failures with exponential backoff.",
+        code_text="def retry():\n    pass\n",
+        category="resilience",
+        language="python",
+        tags=["retry"],
+    )
+    conn.close()
+
+    cli.main(["export", str(export_file)])
+    export_out = capsys.readouterr().out
+    assert "Exported 1 patterns" in export_out
+
+    data = json.loads(export_file.read_text())
+    assert data["format_version"] == 1
+    assert data["patterns"][0]["name"] == "Retry helper"
+
+    monkeypatch.setenv("PATTERN_VAULT_DB", str(target_db))
+    cli.main(["import", str(export_file)])
+    import_out = capsys.readouterr().out
+    assert "1 imported" in import_out
+
+    conn = get_connection(target_db)
+    init_db(conn)
+    row = conn.execute("SELECT name FROM patterns").fetchone()
+    conn.close()
+    assert row["name"] == "Retry helper"
+
+    # Re-importing the same file is a no-op.
+    cli.main(["import", str(export_file)])
+    second_out = capsys.readouterr().out
+    assert "0 imported, 1 already present" in second_out
+
+
+def test_import_rejects_unknown_format_version(monkeypatch, tmp_path, capsys):
+    db_path = tmp_path / "target.db"
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps({"format_version": 999, "patterns": [], "insights": []}))
+
+    monkeypatch.setenv("PATTERN_VAULT_DB", str(db_path))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["import", str(bad_file)])
+
+    assert exc.value.code == 1
+    assert "format_version" in capsys.readouterr().err
 
 
 def test_mcp_subcommand_runs_mcp_server(monkeypatch):
