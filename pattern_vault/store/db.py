@@ -421,8 +421,14 @@ def insert_pattern(
     embedding: Optional[bytes] = None,
     source_url: Optional[str] = None,
     quality_score: Optional[float] = None,
+    created_at: Optional[float] = None,
+    updated_at: Optional[float] = None,
 ) -> int:
-    """Insert a pattern and its code chunk. Returns the pattern ID."""
+    """Insert a pattern and its code chunk. Returns the pattern ID.
+
+    `created_at`/`updated_at` default to now; pass them (e.g. from a vault import)
+    to preserve the original timestamps instead of stamping the import time.
+    """
     now = time.time()
     chash = _content_hash(code_text)
     tags_json = json.dumps(tags or [])
@@ -443,7 +449,9 @@ def insert_pattern(
         (
             name, category, language, tags_json, summary, quality_signal, quality_score,
             source_repo, source_file, line_start, line_end,
-            chash, source_url, now, now,
+            chash, source_url,
+            created_at if created_at is not None else now,
+            updated_at if updated_at is not None else now,
         ),
     )
     pattern_id = cursor.lastrowid
@@ -457,17 +465,39 @@ def insert_pattern(
     return pattern_id
 
 
+def pattern_exists(conn: sqlite3.Connection, code_text: str) -> Optional[int]:
+    """Return the id of a pattern with this exact code text, if one is already stored."""
+    row = conn.execute(
+        "SELECT id FROM patterns WHERE content_hash = ?", (_content_hash(code_text),)
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def find_insight(conn: sqlite3.Connection, repo_path: str, insight_text: str) -> Optional[int]:
+    """Return the id of a repo insight with this exact text, if one is already stored."""
+    row = conn.execute(
+        "SELECT id FROM repo_insights WHERE repo_path = ? AND insight_text = ?",
+        (repo_path, insight_text),
+    ).fetchone()
+    return row["id"] if row else None
+
+
 def insert_insight(
     conn: sqlite3.Connection,
     repo_path: str,
     insight_text: str,
     tags: Optional[list[str]] = None,
+    created_at: Optional[float] = None,
 ) -> int:
-    """Insert a repo insight. Returns the insight ID."""
+    """Insert a repo insight. Returns the insight ID.
+
+    `created_at` defaults to now; pass it (e.g. from a vault import) to
+    preserve the original timestamp instead of stamping the import time.
+    """
     cursor = conn.execute(
         """INSERT INTO repo_insights (repo_path, insight_text, tags, created_at)
            VALUES (?, ?, ?, ?)""",
-        (repo_path, insight_text, json.dumps(tags or []), time.time()),
+        (repo_path, insight_text, json.dumps(tags or []), created_at if created_at is not None else time.time()),
     )
     conn.commit()
     return cursor.lastrowid
