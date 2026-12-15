@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .. import client as model_client
-from ..indexer.chunker import CodeChunk, ast_languages, chunk_file, filter_manifest, scan_directory
+from ..indexer.chunker import (
+    CodeChunk,
+    ast_languages,
+    chunk_file,
+    filter_manifest,
+    scan_directory,
+    split_oversized_chunk,
+)
 from ..indexer.extractor import extract_patterns_sync
 from ..indexer.profiles import DEFAULT_INDEXING_PROFILE, get_indexing_profile
 from ..store.db import get_connection, init_db, insert_pattern
@@ -25,7 +32,8 @@ class IndexStats:
     files_scanned: int = 0
     files_skipped: int = 0  # dropped by the scanner or filters
     chunks_skipped: int = 0  # already stored as a pattern
-    chunks_oversized: int = 0  # over MAX_CHUNK_TOKENS, never sent to the model
+    chunks_split: int = 0  # over MAX_CHUNK_TOKENS, broken into smaller pieces that were sent
+    chunks_oversized: int = 0  # over MAX_CHUNK_TOKENS and could not be split further, never sent
     chunks_extracted: int = 0
     patterns_found: int = 0
     patterns_stored: int = 0
@@ -38,7 +46,7 @@ class IndexStats:
 
 
 BATCH_SIZE = 5  # chunks per Claude API call
-MAX_CHUNK_TOKENS = 4_000  # larger chunks are skipped, not trimmed (tokens ≈ chars / 4)
+MAX_CHUNK_TOKENS = 4_000  # larger chunks are split into pieces that fit (tokens ≈ chars / 4)
 EXTRACTION_MAX_ATTEMPTS = 3
 EXTRACTION_BACKOFF_SECONDS = 1.0
 
@@ -119,29 +127,28 @@ def index_directory(
     # Step 3: Chunk all files
     all_chunks: list[tuple[dict, CodeChunk]] = []  # (file_info, chunk)
 
+    max_chars = MAX_CHUNK_TOKENS * 4
+
     for file_info in manifest.files:
         stats.files_scanned += 1
         try:
             chunks = chunk_file(file_info["path"], file_info["language"])
             for chunk in chunks:
-                # Check if this chunk's code is already in the DB
-                chash = hashlib.sha256(chunk.code.encode()).hexdigest()[:16]
-                existing = conn.execute(
-                    "SELECT id FROM patterns WHERE content_hash = ?", (chash,)
-                ).fetchone()
-                if existing:
-                    stats.chunks_skipped += 1
-                    continue
-                if len(chunk.code) > MAX_CHUNK_TOKENS * 4:
-                    stats.chunks_oversized += 1
+                if len(chunk.code) > max_chars:
+                    sub_chunks = split_oversized_chunk(chunk, max_chars)
+                    if len(sub_chunks) > 1:
+                        stats.chunks_split += 1
+                    for sub_chunk in sub_chunks:
+                        _consider_chunk(conn, file_info, sub_chunk, stats, all_chunks, max_chars)
                     continue
 
-                all_chunks.append((file_info, chunk))
-                stats.chunks_extracted += 1
+                _consider_chunk(conn, file_info, chunk, stats, all_chunks, max_chars)
         except Exception as e:
             stats.errors.append(f"Error chunking {file_info['relative']}: {e}")
 
     log(f"Extracted {stats.chunks_extracted} chunks from {stats.files_scanned} files")
+    if stats.chunks_split:
+        log(f"Split {stats.chunks_split} oversized chunks into smaller pieces.")
     if stats.chunks_oversized:
         log(f"Skipped {stats.chunks_oversized} chunks over {MAX_CHUNK_TOKENS} tokens.")
 
@@ -270,3 +277,25 @@ def index_directory(
 
 def _passes_profile_quality(quality_score: float | None, minimum: float) -> bool:
     return quality_score is not None and quality_score >= minimum
+
+
+def _consider_chunk(
+    conn,
+    file_info: dict,
+    chunk: CodeChunk,
+    stats: IndexStats,
+    all_chunks: list[tuple[dict, CodeChunk]],
+    max_chars: int,
+) -> None:
+    """Dedup-check a chunk and either queue it for extraction, or count it skipped/oversized."""
+    chash = hashlib.sha256(chunk.code.encode()).hexdigest()[:16]
+    existing = conn.execute("SELECT id FROM patterns WHERE content_hash = ?", (chash,)).fetchone()
+    if existing:
+        stats.chunks_skipped += 1
+        return
+    if len(chunk.code) > max_chars:
+        stats.chunks_oversized += 1
+        return
+
+    all_chunks.append((file_info, chunk))
+    stats.chunks_extracted += 1

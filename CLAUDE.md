@@ -326,7 +326,7 @@ Defined in `pattern_vault/agent/tools.py` as `TOOL_DEFINITIONS` list (JSON schem
 
 This is critical for the agent's effectiveness:
 
-1. **During batch indexing**: Tree-sitter chunks files at the symbol level BEFORE Claude sees them. A 10K-line file becomes ~50 individual function chunks. Each Claude API call gets 3-5 small chunks (BATCH_SIZE=5 in batch.py). Chunks over `MAX_CHUNK_TOKENS` (4,000; tokens ≈ chars / 4) are skipped, not trimmed, and counted in `IndexStats.chunks_oversized`. Sonnet is used for cost/speed.
+1. **During batch indexing**: Tree-sitter chunks files at the symbol level BEFORE Claude sees them. A 10K-line file becomes ~50 individual function chunks. Each Claude API call gets 3-5 small chunks (BATCH_SIZE=5 in batch.py). Chunks over `MAX_CHUNK_TOKENS` (4,000; tokens ≈ chars / 4) are split instead of dropped: `split_oversized_chunk()` in `chunker.py` first tries inner AST symbols (e.g. an oversized class becomes its methods), then blank-line blocks, then raw line count — each piece keeps accurate `line_start`/`line_end` and no line is lost, duplicated, or cut mid-line. Each piece is deduped by its own `content_hash` like any other chunk. Pieces successfully split count in `IndexStats.chunks_split`; only a piece that still can't fit under the limit (e.g. one enormous line) is skipped and counted in `IndexStats.chunks_oversized`. Sonnet is used for cost/speed.
 
 2. **During interactive analysis**: Tool-driven progressive loading. Claude starts with the directory tree (~200 tokens), reads specific files on demand, parses ASTs only for interesting files. A typical turn uses <10K tokens of tool results.
 
@@ -359,7 +359,7 @@ Add a new branch in `pattern_vault/client.py` in both `make_client()` and `make_
 
 ## Testing
 
-Pytest covers database path resolution, insert/search, chunking (including deeply nested files), the oversized-chunk gate, grammar fallback reporting, dry-run indexing, agent file-tool safety, token usage, Ollama client adaptation, and the current indexed-job persistence/filter/profile surface.
+Pytest covers database path resolution, insert/search, chunking (including deeply nested files), oversized-chunk splitting (inner AST symbols, blank lines, line count, and the unsplittable-remainder case), grammar fallback reporting, dry-run indexing, agent file-tool safety, token usage, Ollama client adaptation, and the current indexed-job persistence/filter/profile surface.
 
 ```bash
 uv run --extra dev --extra web ruff check pattern_vault tests
@@ -379,9 +379,8 @@ cd web && npm run build
 7. **Ranking with numeric quality scores**: `quality_score` is stored (schema v10) and returned by MCP `search_patterns`, but search ranking does not yet combine it with BM25.
 8. **Multi-vault support**: Per-project vaults via project-scoped `PATTERN_VAULT_DB`.
 9. **Grammar coverage**: Only Python, JavaScript and TypeScript/TSX have tree-sitter grammars. Other languages are split on blank lines and give the model fragments. The batch log, Explorer and Ingestion panels name those languages, but nothing fixes them yet. With `tree-sitter-cpp` installed, `llama-context.cpp` went from 837 chunks to 209.
-10. **Oversized chunks are dropped**: Chunks over `MAX_CHUNK_TOKENS` are skipped, so very large functions are never indexed. Splitting them into sub-chunks is not implemented.
-11. **MCP SDK 2.x migration**: `mcp` is pinned `<2` because 2.x renamed `FastMCP` to `MCPServer` (`from mcp.server.mcpserver import MCPServer`) and changed other APIs. Port `pattern_vault/server/mcp_server.py` before lifting the pin.
-12. **Tailwind 4 migration**: `npm audit` reports 3 moderate findings, all from `postcss-selector-parser` <7.1.6 (Dependabot #87), which Tailwind 3 and `postcss-nested` pin to `^6`. They are build-time only and don't ship in the app. The fix is Tailwind 4, which changes the config format and design tokens.
+10. **MCP SDK 2.x migration**: `mcp` is pinned `<2` because 2.x renamed `FastMCP` to `MCPServer` (`from mcp.server.mcpserver import MCPServer`) and changed other APIs. Port `pattern_vault/server/mcp_server.py` before lifting the pin.
+11. **Tailwind 4 migration**: `npm audit` reports 3 moderate findings, all from `postcss-selector-parser` <7.1.6 (Dependabot #87), which Tailwind 3 and `postcss-nested` pin to `^6`. They are build-time only and don't ship in the app. The fix is Tailwind 4, which changes the config format and design tokens.
 
 ## Dependencies
 
