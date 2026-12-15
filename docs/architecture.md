@@ -61,7 +61,7 @@ Instead of splitting text files arbitrarily by character count (which breaks cod
 -   It breaks down source code into functional syntactic blocks, such as **classes**, **functions**, and **methods**.
 -   If a language doesn't have an active tree-sitter grammar, the chunker falls back to blank-line chunk boundaries. The batch log names those languages, `/api/health` lists the languages that do have a grammar (`ast_languages`), and the Explorer and Ingestion panels warn about the rest. This is a known limitation.
 -   The AST walk uses an explicit stack, so deeply nested files (such as generated C headers) don't hit Python's recursion limit.
--   Chunks over `MAX_CHUNK_TOKENS` (4,000 tokens, estimated as characters / 4) are skipped before extraction and counted as `chunks_oversized`. Dry runs report the same count.
+-   Chunks over `MAX_CHUNK_TOKENS` (4,000 tokens, estimated as characters / 4) are split instead of dropped: `split_oversized_chunk()` tries inner AST symbols first (e.g. an oversized class becomes its methods), then blank-line blocks, then raw line count, keeping each piece's `line_start`/`line_end` accurate and never cutting a line in half. Split pieces are counted as `chunks_split`; only a piece that still can't fit under the limit is skipped, counted as `chunks_oversized`. Dry runs report both counts.
 -   This ensures the LLM receives complete, syntactically coherent modules of code to analyze.
 
 ### Phase C: Model Pattern Extraction

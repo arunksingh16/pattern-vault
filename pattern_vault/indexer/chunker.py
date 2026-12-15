@@ -72,6 +72,15 @@ SYMBOL_TYPES: dict[str, list[str]] = {
     ],
 }
 
+# Node types that wrap inner symbols worth splitting out on their own (e.g. a class
+# body's methods). Used only when splitting an oversized chunk — normal chunking
+# captures these whole, matched against SYMBOL_TYPES above.
+CONTAINER_TYPES: dict[str, list[str]] = {
+    "python": ["class_definition"],
+    "javascript": ["class_declaration", "export_statement"],
+    "typescript": ["class_declaration", "export_statement", "interface_declaration"],
+}
+
 # Default for languages not explicitly listed
 DEFAULT_SYMBOL_TYPES = [
     "function_definition",
@@ -355,6 +364,153 @@ def chunk_file_simple(file_path: str | Path, language: str) -> list[CodeChunk]:
             ))
 
     return chunks
+
+
+def split_oversized_chunk(chunk: CodeChunk, max_chars: int) -> list[CodeChunk]:
+    """
+    Split a chunk whose code exceeds max_chars into pieces that fit.
+
+    Tries inner AST symbols first (e.g. the methods of an oversized class),
+    then blank-line blocks, then raw line count. Every piece keeps accurate
+    line_start/line_end and no line is lost, duplicated, or cut mid-line. A
+    piece that still exceeds max_chars after all three strategies (e.g. one
+    enormous single line) is returned as-is — the caller is expected to count
+    and drop it rather than cut mid-line.
+    """
+    if len(chunk.code) <= max_chars:
+        return [chunk]
+
+    pieces = _split_by_ast_symbols(chunk)
+    if len(pieces) <= 1:
+        pieces = _split_by_blank_lines(chunk)
+    if len(pieces) <= 1:
+        pieces = _split_by_line_count(chunk, max_chars)
+
+    result: list[CodeChunk] = []
+    for piece in pieces:
+        if len(piece.code) <= max_chars:
+            result.append(piece)
+        else:
+            # A method or blank-line block that's itself still oversized — slice it by
+            # line count. If even that can't shrink it (one huge line), it comes back
+            # unchanged and the caller counts it as oversized.
+            result.extend(_split_by_line_count(piece, max_chars))
+    return result
+
+
+def _split_by_ast_symbols(chunk: CodeChunk) -> list[CodeChunk]:
+    """Try to split a chunk at its inner AST symbols (e.g. the methods of a class).
+
+    Parses chunk.code on its own and looks for symbol nodes nested inside
+    container nodes (CONTAINER_TYPES). Returns [chunk] unchanged if no parser is
+    available or no more than one inner symbol is found (nothing to split).
+    """
+    grammar = "tsx" if Path(chunk.file_path).suffix == ".tsx" else chunk.language
+    parser, _lang = _try_load_parser(grammar)
+    if parser is None:
+        return [chunk]
+
+    source_bytes = chunk.code.encode("utf-8")
+    try:
+        tree = parser.parse(source_bytes)
+    except Exception:
+        return [chunk]
+
+    symbol_types = SYMBOL_TYPES.get(chunk.language, DEFAULT_SYMBOL_TYPES)
+    container_types = CONTAINER_TYPES.get(chunk.language, [])
+    nodes = []
+
+    def visit(node):
+        if node.type in container_types:
+            for child in node.children:
+                visit(child)
+            return
+        if node.type in symbol_types:
+            nodes.append(node)
+            return
+        for child in node.children:
+            visit(child)
+
+    visit(tree.root_node)
+
+    if len(nodes) <= 1:
+        return [chunk]
+
+    pieces: list[CodeChunk] = []
+    for node in nodes:
+        name = _get_symbol_name(node, source_bytes)
+        symbol_type = node.type.replace("_definition", "").replace("_declaration", "").replace("_item", "")
+        code = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+        pieces.append(CodeChunk(
+            symbol_name=f"{chunk.symbol_name}.{name}",
+            symbol_type=symbol_type,
+            code=code,
+            file_path=chunk.file_path,
+            language=chunk.language,
+            line_start=chunk.line_start + node.start_point[0],
+            line_end=chunk.line_start + node.end_point[0],
+        ))
+    return pieces
+
+
+def _split_by_blank_lines(chunk: CodeChunk) -> list[CodeChunk]:
+    """Split a chunk's code into blocks that each end on a blank line.
+
+    Unlike chunk_file_simple, no block is dropped as trivial — every line must
+    survive the split.
+    """
+    lines = chunk.code.split("\n")
+    pieces: list[CodeChunk] = []
+    block_start = 0
+
+    for offset, line in enumerate(lines):
+        if line.strip() == "" and offset > block_start:
+            pieces.append(_make_split_piece(chunk, lines[block_start:offset + 1], block_start, offset))
+            block_start = offset + 1
+
+    if block_start <= len(lines) - 1:
+        pieces.append(_make_split_piece(chunk, lines[block_start:], block_start, len(lines) - 1))
+
+    return pieces or [chunk]
+
+
+def _split_by_line_count(chunk: CodeChunk, max_chars: int) -> list[CodeChunk]:
+    """Split a chunk's code into consecutive line groups that each fit under max_chars.
+
+    A single line longer than max_chars on its own becomes its own (still
+    oversized) piece — lines are never cut mid-line.
+    """
+    lines = chunk.code.split("\n")
+    pieces: list[CodeChunk] = []
+    block_start = 0
+    current: list[str] = []
+
+    for offset, line in enumerate(lines):
+        candidate = current + [line]
+        if current and len("\n".join(candidate)) > max_chars:
+            pieces.append(_make_split_piece(chunk, current, block_start, offset - 1))
+            current = [line]
+            block_start = offset
+        else:
+            current = candidate
+
+    if current:
+        pieces.append(_make_split_piece(chunk, current, block_start, len(lines) - 1))
+
+    return pieces
+
+
+def _make_split_piece(chunk: CodeChunk, lines_slice: list[str], start_offset: int, end_offset: int) -> CodeChunk:
+    """Build a CodeChunk for a slice of chunk.code, with absolute line numbers."""
+    return CodeChunk(
+        symbol_name=f"{chunk.symbol_name}_L{chunk.line_start + start_offset}",
+        symbol_type=chunk.symbol_type,
+        code="\n".join(lines_slice),
+        file_path=chunk.file_path,
+        language=chunk.language,
+        line_start=chunk.line_start + start_offset,
+        line_end=chunk.line_start + end_offset,
+    )
 
 
 def chunk_file(file_path: str | Path, language: Optional[str] = None) -> list[CodeChunk]:

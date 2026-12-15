@@ -303,9 +303,9 @@ def test_index_directory_stores_quality_score_for_search(monkeypatch, tmp_path):
     assert results[0]["quality_score"] == 0.9
 
 
-def test_index_directory_never_sends_oversized_chunk_to_extractor(monkeypatch, tmp_path):
-    # One ~50k-token function would overflow a small model's context and spend the
-    # whole batch on code too big to reuse; it must be dropped before extraction.
+def test_index_directory_splits_oversized_function_into_pieces(monkeypatch, tmp_path):
+    # A ~50k-token function with no inner symbols or blank lines must be split on raw
+    # line count into pieces that fit, instead of being dropped whole.
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "service.py").write_text(
@@ -329,11 +329,76 @@ def test_index_directory_never_sends_oversized_chunk_to_extractor(monkeypatch, t
     stats = index_directory(repo, db_path=tmp_path / "patterns.db")
     dry_stats = index_directory(repo, db_path=tmp_path / "patterns.db", dry_run=True)
 
-    assert sent_symbols == ["useful_retry"]
+    assert "useful_retry" in sent_symbols
+    assert sum(name.startswith("generated_table") for name in sent_symbols) > 1
+    assert stats.chunks_split == 1
+    assert stats.chunks_oversized == 0
+    assert stats.chunks_extracted == len(sent_symbols)
+    # A dry run must show the same counts, so users see the effect before paying for a run.
+    assert dry_stats.chunks_split == 1
+    assert dry_stats.chunks_oversized == 0
+    assert dry_stats.chunks_extracted == stats.chunks_extracted
+
+
+def test_index_directory_splits_oversized_class_into_methods(monkeypatch, tmp_path):
+    # A class over the limit whose methods each fit must be indexed as its methods,
+    # with correct line ranges, instead of being dropped whole.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    method_count = 500
+    source_lines = ["class Big:"]
+    for index in range(method_count):
+        source_lines.append(f"    def method_{index}(self):")
+        source_lines.append(f"        return {index}")
+        source_lines.append("")
+    (repo / "service.py").write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+
+    sent_chunks = []
+
+    def fake_extract(chunks, **_kwargs):
+        sent_chunks.extend(chunks)
+        return []
+
+    monkeypatch.setattr(batch_module, "extract_patterns_sync", fake_extract)
+
+    stats = index_directory(repo, db_path=tmp_path / "patterns.db")
+
+    assert stats.chunks_split == 1
+    assert stats.chunks_oversized == 0
+    names = [chunk["symbol_name"] for chunk in sent_chunks]
+    assert "Big.method_0" in names
+    assert f"Big.method_{method_count - 1}" in names
+    assert len(names) == method_count
+    for chunk in sent_chunks:
+        line = source_lines[chunk["line_start"] - 1]
+        assert line.strip().startswith("def method_")
+
+
+def test_index_directory_drops_piece_that_still_cannot_be_split(monkeypatch, tmp_path):
+    # Splitting pulls the short header line out on its own, but one single enormous
+    # line can't be split further without cutting mid-line, so it stays dropped.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    huge_line = "    x = " + "1" * 20_000
+    (repo / "service.py").write_text(
+        "def generated_blob():\n" + huge_line + "\n    return 1\n",
+        encoding="utf-8",
+    )
+    sent_symbols = []
+
+    def fake_extract(chunks, **_kwargs):
+        sent_symbols.extend(chunk["symbol_name"] for chunk in chunks)
+        return []
+
+    monkeypatch.setattr(batch_module, "extract_patterns_sync", fake_extract)
+
+    stats = index_directory(repo, db_path=tmp_path / "patterns.db")
+
+    assert stats.chunks_split == 1
     assert stats.chunks_oversized == 1
-    assert stats.chunks_extracted == 1
-    # A dry run must show the same count, so users see it before paying for a run.
-    assert dry_stats.chunks_oversized == 1
+    assert all("generated_blob" in name for name in sent_symbols)
+    # The header and return lines were small enough to send; the huge line was not.
+    assert len(sent_symbols) == 2
 
 
 def test_workspace_job_reports_languages_without_ast_grammar(monkeypatch, tmp_path):

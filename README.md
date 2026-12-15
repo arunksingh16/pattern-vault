@@ -418,7 +418,7 @@ Bluntly: this is useful, but it is still early.
 - Search only covers model-written metadata (name, summary, tags, category, language, notes), not the code itself.
 - Reindexing is not incremental. Chunks already stored as patterns are skipped, but every file is re-chunked and chunks the model rejected before are sent again, which costs model calls.
 - Tree-sitter grammars ship for Python, JavaScript and TypeScript only. Other languages are split on blank lines, which gives the model weaker chunks. The index log and the Explorer and Ingestion panels name the affected languages; adding more grammars is future work.
-- Chunks over 4,000 tokens are skipped rather than split, so very large functions are never indexed. The count is reported as `chunks_oversized`.
+- Chunks over 4,000 tokens are split into smaller pieces (inner AST symbols, then blank-line blocks, then raw line count) so large functions and classes still get indexed; the count is reported as `chunks_split`. Only a remaining piece that still can't fit (e.g. one enormous line) is skipped, reported as `chunks_oversized`.
 - Extraction is mostly sequential. Large repositories can be slow and expensive.
 - The React build currently pulls many Shiki language/theme chunks; production bundle optimization is needed.
 - Stored patterns depend on model judgment. Curated mode helps, but you should still review important patterns.
